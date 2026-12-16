@@ -1,90 +1,62 @@
-# Resilient AWS Web Service with Terraform
+# Resilient AWS web service with Terraform
 
-This project deploys a small web service on AWS using Terraform. I built it to learn how to improve on a basic public EC2 deployment by adding private networking, load balancing, automatic recovery, and safer administrative access.
+I built this project to learn how to put a website on the internet while keeping its servers private. I also wanted to see how a load balancer and Auto Scaling could keep the site reachable if a server failed.
 
-The application runs on three private EC2 instances behind a public Application Load Balancer. An Auto Scaling Group maintains capacity across two Availability Zones, and AWS Systems Manager provides access without SSH or public IP addresses.
+The application is a static Nginx test page. The focus is the infrastructure around it. One public Application Load Balancer accepts requests. Behind it, an Auto Scaling group runs EC2 instances in private subnets across two Availability Zones. I developed the Terraform module locally with Floci, deployed it to AWS in `us-east-1`, and destroyed the resources after validation to avoid ongoing charges.
 
-I developed the reusable Terraform module with the local Floci emulator, validated it in real AWS, documented the results, and destroyed the resources afterward to control cost.
+[See the AWS deployment evidence](docs/evidence/README.md)
 
-## Architecture
+## How a request reaches Nginx
 
-[![Terraform-managed resilient web service on AWS](docs/architecture/aws-resilient-web-service.png)](docs/architecture/aws-resilient-web-service.svg)
+[![One public load balancer spans two public subnets and forwards HTTP requests to private EC2 instances across two Availability Zones.](docs/architecture/aws-resilient-web-service.png)](docs/architecture/aws-resilient-web-service.svg)
 
-The VPC spans two Availability Zones, with a public and private subnet in each. The public subnets host the load balancer and route internet traffic through an Internet Gateway. The private subnets host the EC2 instances and have no default route to the internet. VPC endpoints provide private paths to the AWS services the instances need.
+Each Availability Zone has one public subnet and one private subnet. The load balancer spans both public subnets and accepts HTTP on port 80. The EC2 security group accepts application traffic only from the load balancer's security group. Visitors can reach Nginx through the load balancer while the instances stay off the public internet.
 
-## Why It Is Resilient
+The public subnets share a route table with a default route to the Internet Gateway. Each private subnet has its own route table with no default internet route. I used VPC endpoints for the AWS services the instances need, so the lab can run without a NAT Gateway.
 
-- Resources span two Availability Zones instead of depending on one location.
-- Public and private subnets exist in both Availability Zones, so the network design supports workloads in either zone.
-- The Auto Scaling Group maintains three instances and can replace unhealthy ones.
-- Load balancer health checks prevent traffic from reaching unhealthy targets.
-- CloudWatch CPU alarms can scale capacity between three and four instances.
-- Rolling instance refreshes keep at least 70% of the group healthy during updates.
-- Terraform makes the environment repeatable and reviewable.
+## How the service handles an unhealthy instance
 
-## Why It Is Safer
+The load balancer checks the Nginx homepage and normally routes requests to healthy targets. Auto Scaling uses the load balancer's health checks to identify and replace unhealthy instances. The group starts with three instances across two Availability Zones, so the service has more than one place to run.
 
-- EC2 instances have no public IPv4 addresses.
-- Separate route tables keep the private subnets from receiving a direct internet route.
-- Administration uses Session Manager instead of SSH or key pairs.
-- EC2 accepts HTTP only from the load balancer security group.
-- Systems Manager endpoints accept HTTPS only from the EC2 security group.
-- S3 and Systems Manager VPC endpoints provide private access to required AWS services without a NAT Gateway.
-- AWS credentials are supplied externally and are not stored in Terraform files.
-- State files, credentials, logs, and other sensitive local files are excluded from Git.
+CloudWatch alarms can adjust capacity between three and four instances based on CPU usage. Terraform sets the starting capacity and lets Auto Scaling manage changes after deployment. The launch template gives replacement instances the same startup steps, and rolling instance refresh allows updates in batches.
 
-## AWS Validation
+## How I access the servers and install software
 
-I deployed the project in `us-east-1` and confirmed that:
+**Session Manager gives me a terminal on a private server.** I can use it to check whether Nginx is running or read its logs. The SSM agent on EC2 opens an outbound HTTPS connection through the VPC endpoints. I can start a session with my AWS permissions without a public IP on the instance, an inbound SSH port, or an SSH key. [AWS Session Manager documentation](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html)
 
-- The public load balancer returned the expected Nginx response.
-- All three EC2 targets were healthy across two Availability Zones.
-- The instances had no public IP addresses.
-- The private route tables had no default internet route or NAT Gateway.
-- The S3 and Systems Manager endpoints were available.
-- All instances appeared online in Systems Manager Fleet Manager.
-- Session Manager provided shell access without SSH.
-- A final Terraform plan reported no configuration differences.
-- `terraform destroy` removed the temporary AWS resources.
+There are two interface endpoints because there are two services. The agent uses `ssm` for Systems Manager API calls and `ssmmessages` for session traffic. Each endpoint has one network interface with a private IP in each private subnet. That makes four endpoint network interfaces across the two Availability Zones. [Systems Manager VPC endpoint documentation](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-create-vpc.html)
 
-[View the sanitized deployment evidence →](docs/evidence/README.md)
+**Amazon S3 gives the servers access to the software they need.** At startup, EC2 downloads Nginx from the Amazon Linux 2023 package repository, which AWS hosts in S3. The S3 gateway endpoint adds a route to both private route tables so the instances can download packages without a NAT Gateway. Nginx on EC2 serves the test page. [Amazon Linux repository documentation](https://docs.aws.amazon.com/linux/al2023/ug/live-patching.html) · [S3 gateway endpoint documentation](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html)
 
+## What I verified in AWS
 
-## Repository Structure
+- The public load balancer returned the Nginx test page, and all three targets were healthy across two Availability Zones.
+- The instances had no public IPv4 addresses. All three registered with Systems Manager, and I opened a shell through Session Manager.
+- After deployment, Terraform reported no pending changes. I destroyed the AWS resources after testing.
 
-```text
-terraform-arch/
-├── environments/
-│   ├── aws/          # Real AWS configuration
-│   └── floci/        # Local emulator configuration
-├── modules/
-│   └── web_service/  # Reusable infrastructure module
-└── docs/
-    ├── architecture/ # Presentation-ready architecture diagram
-    └── evidence/     # Sanitized AWS screenshots
-```
+## Tradeoffs and next steps
 
-## Run the Project
+- **The page is static.** This keeps the proof of concept focused on networking and instance recovery. A service that saves user data would need a separate plan for storage, backups, and recovery.
+- **The public listener uses HTTP.** Private subnets limit direct access to EC2, while browser traffic remains unencrypted. I would add an HTTPS listener with an AWS Certificate Manager certificate before serving sensitive traffic.
+- **The private subnets have limited outbound access.** The S3 endpoint covers the Amazon Linux repository. If a future application needs a third-party API or repository, I would choose an outbound path for that dependency.
+- **The AWS test covered deployment and access.** A useful next test is to stop one instance, send requests during recovery, and record how long Auto Scaling takes to register a healthy replacement. The three-to-four-instance range is sized for the lab, and a load test would help choose capacity for a real workload.
+- **Terraform state is local.** If a team used this project, I would move state to encrypted shared storage with locking so two people cannot apply changes at the same time.
 
-Use an authenticated AWS CLI profile and do not place credentials in Terraform files.
+## Run the project
+
+Both `environments/aws` and `environments/floci` use the same `modules/web_service` module. The AWS environment uses your local AWS credentials. The Floci environment targets the local emulator.
+
+For AWS, authenticate with a configured AWS CLI profile. If the profile uses single sign-on, run `aws sso login --profile terraform-lab` with your profile name. Review the plan before applying. EC2, the load balancer, and the interface endpoints can incur charges until you destroy them.
 
 ```bash
 cd environments/aws
-export AWS_PROFILE=terraform-lab
-aws sso login
+export AWS_PROFILE=terraform-lab  # Replace with your profile name.
 terraform init
 terraform plan
 terraform apply
+terraform output -raw alb_dns_name
 ```
 
-Retrieve the load balancer address with `terraform output -raw alb_dns_name`. When finished, run `terraform destroy` because EC2, the load balancer, and interface endpoints can create hourly charges.
+Open the returned hostname using `http://`. When you finish testing, run `terraform destroy` from the same directory. Keep credentials and Terraform state out of Git.
 
-For local development with Floci, run the same Terraform commands from `environments/floci` while the emulator is available on port `4566`.
-
-## Next Steps
-
-The current scope focuses on a multi-AZ VPC, isolated private compute, secure administration, and automated scaling. Future improvements include TLS with ACM, encrypted remote state with locking, tighter IAM policies, centralized logging, consistent resource tags, and automated Terraform checks in CI.
-
-## What I Learned
-
-This project gave me hands-on experience with Terraform modules, AWS networking, load balancing, Auto Scaling, IAM, VPC endpoints, Systems Manager, troubleshooting, and cost-aware cleanup. More importantly, I learned why private networking, health checks, multiple Availability Zones, and controlled administrative access matter.
+For local development, run `docker compose up -d floci` from the repository root. Run `terraform init`, `terraform plan`, and `terraform apply` from `environments/floci` while Floci is listening on port 4566.
